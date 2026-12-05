@@ -11,12 +11,12 @@ the watcher, scanner and database.
 | roots | none | Selected root records, each containing `path` |
 | drives | none | Local drive records with `path,name,type,total,free` |
 | status, pause, resume, cancel | none | Scan progress with `state,count,path,errors,message` |
-| start | path | Starts a user-requested scan and returns progress |
-| exclusions | Optional values (absolute directory paths) | Current custom exclusions as strings. Built-in exclusions also apply |
+| start | path | Starts or queues a full scan. Status includes the active path, deep flag, and queued paths. Requests survive app restarts. |
+| exclusions | Optional values (absolute file or folder paths) | Current user-selected exclusions as strings. Built-in protections always apply |
 | list | See below | `{items,total}` |
 | detail | path | One entry including `tags,links,collections,note,bookmarked` |
 | dashboard | none | `{files,folders,bytes,emptyCount,potentialGroups,potentialFiles,byType,byDrive,largestFiles,largestFolders,recent,recentCreated,empty}` |
-| storage | Optional path, group (folder/type/drive), offset, limit | `{items,total,otherBytes}`, each item has name, path, kind, size and count. Type aggregates have a null path |
+| storage | Optional path, group (folder/type/drive), offset, limit | `{items,total,otherBytes,sizeKnown}` with size completeness for the full result. Each item has name, path, kind, size and count. Type aggregates have a null path |
 | overlay | path and any of tags (strings), note, bookmarked (boolean), collections (strings) | Updated detail. Named arrays replace previous membership |
 | link | path, target, optional remove (boolean) | Updated detail. Relationships are undirected |
 | collections | Optional name to create | List of collection names, including empty ones |
@@ -30,8 +30,12 @@ the watcher, scanner and database.
 Each entry exposes `id,path,parent,name,kind,ext,size,created,modified,attrs,
 total_size,child_files,child_folders,tags,links`. Dates are Unix seconds.
 `kind` is file or folder. Extensions are lowercase without the leading dot.
-`size` is logical file size, while `total_size` gives aggregated directory
-size. A list page includes tags and links. Full notes and collections are
+`size` is logical file size, while `total_size` gives the sum of
+indexed bytes. Files and folders include `scan_state` and `size_known`.
+Display **Unknown** when `size_known` is false. An `excluded` row identifies
+a user-excluded file or folder. An `unreadable` row identifies an access failure.
+Links and offline entries expose metadata only. FileOS does not enumerate their children.
+A list page includes tags and links. Full notes and collections are
 retrieved with detail.
 
 List filters can be combined: parent (direct children), directory (descendants),
@@ -43,7 +47,8 @@ local day. Sort fields are name, path, kind, ext, size, created, modified,
 child_files and child_folders. Sorting supports desc, limit (1–500) and offset.
 
 Folder storage returns direct children or selected roots when path is omitted.
-Type and drive storage group indexed file bytes. `otherBytes` covers the
+Type and drive storage group indexed file bytes. A group with `size_known=0`
+has an incomplete total. `otherBytes` covers the
 sum outside the returned page. Dashboard distribution records use name, size
 and count; drive records also contain path. Its ranked lists contain entries.
 Potential groups count matching file sizes. Only a user-started SHA-256 run

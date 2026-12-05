@@ -1,4 +1,4 @@
-import { h, ic, base } from "./shared.js";
+import { h, ic, base, canOpenEntry, canBrowseChildren } from "./shared.js";
 import { mountGraph, mountTree, mountStorage } from "./visuals.js";
 import { mountLibrary } from "./library.js";
 import { overview, allDrives, settingsPage } from "./dashboard.js";
@@ -620,14 +620,14 @@ document.addEventListener("contextmenu", (e) => {
     const info = await api("detail", { path });
     showMenu(e.clientX, e.clientY, [
       ["Inspect", "info", () => select(path)],
-      ...(info.kind === "folder"
+      ...(canBrowseChildren(info)
         ? [
             ["Browse", "folder-open", () => navigate(path)],
             ["Focus graph", "network", () => view("graph", path)],
             ["Export Markdown tree", "download", () => doExport("md", path)],
           ]
         : []),
-      ["Open in Windows", "external-link", () => openFile(path)],
+      ...(canOpenEntry(info) ? [["Open in Windows", "external-link", () => openFile(path)]] : []),
       ["Copy path", "copy", () => window.fileOS.copy(path)],
       [
         info.bookmarked ? "Remove bookmark" : "Bookmark",
@@ -654,11 +654,13 @@ function showStatus() {
   const omissions = status.errors
     ? " · " + status.errors + " skipped or inaccessible"
     : "";
+  const scope = busy && status.path ? (status.deep ? "Full scan of " : "Folder update for ") + status.path : "";
+  const queued = status.queued || [];
   $("#statusbar").innerHTML =
     '<i class="status-dot ' +
     (busy ? "busy" : "") +
     '"></i><span title="' +
-    h(status.message) +
+    h([scope, status.message].filter(Boolean).join(" · ")) +
     '">' +
     state +
     "</span>" +
@@ -682,6 +684,10 @@ function showStatus() {
       ? '<span title="A location could not be monitored"> · Watch errors ' +
         status.watch_errors +
         "</span>"
+      : "") +
+    (queued.length
+      ? '<span class="status-path" title="' + h(queued.join("\n")) + '">Full scan queued for ' +
+        h(queued[0]) + (queued.length > 1 ? " (+" + (queued.length - 1) + ")" : "") + "</span>"
       : "") +
     '<span class="status-end">' +
     ic("database") +

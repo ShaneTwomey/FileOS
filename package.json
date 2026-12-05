@@ -1,7 +1,7 @@
 {
   "name": "fileos",
   "productName": "FileOS",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "description": "Local file inventory and visual Windows explorer",
   "author": "FileOS",
   "private": true,

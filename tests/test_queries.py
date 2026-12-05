@@ -2,10 +2,12 @@
 
 import csv
 import ctypes
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,7 +23,6 @@ from service import Service
 
 class CatalogIntegration(unittest.TestCase):
     def setUp(self):
-        # The indexer's default exclusions include AppData and credential stores.
         # Keep synthetic input below a caller-controlled working directory.
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("FILEOS_TEST_WORK",os.getcwd()))
         self.addCleanup(self.tmp.cleanup)
@@ -74,6 +75,130 @@ class CatalogIntegration(unittest.TestCase):
         self.assertEqual(self.call("list",directory=str(self.a))["total"],1)
         self.assertEqual(self.call("list",drive=self.root.anchor,kind="file",limit=2,offset=3)["total"],5)
         self.assertEqual(len(self.call("list",query="日本語")["items"]),1)
+
+    def test_browsing_legacy_inventory_refreshes_permitted_folders(self):
+        root = self.area / "Old inventory"
+        names = ["Reference", "Drafts"]
+        for name in [*names, "Windows", ".ssh"]:
+            (root / name).mkdir(parents=True)
+            (root / name / "readable.txt").write_text("allowed")
+        keep = root / "keep.txt"
+        keep.write_bytes(b"data")
+        dbpath = self.area / "state" / "legacy.sqlite"
+        # Original release schema, with a saved snapshot that predates the new folders.
+        with closing(sqlite3.connect(dbpath)) as db, db:
+            db.executescript("""
+                CREATE TABLE entries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                 parent TEXT COLLATE NOCASE, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 ext TEXT NOT NULL, size INTEGER NOT NULL, created REAL NOT NULL,
+                 modified REAL NOT NULL, attrs INTEGER NOT NULL, total_size INTEGER NOT NULL DEFAULT 0,
+                 child_files INTEGER NOT NULL DEFAULT 0, child_folders INTEGER NOT NULL DEFAULT 0,
+                 enumerated INTEGER NOT NULL DEFAULT 0, physically_empty INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE roots (path TEXT PRIMARY KEY COLLATE NOCASE, scanned REAL NOT NULL);
+                CREATE TABLE file_notes (path TEXT PRIMARY KEY COLLATE NOCASE, note TEXT NOT NULL,
+                    bookmarked INTEGER NOT NULL, FOREIGN KEY(path) REFERENCES entries(path) ON DELETE CASCADE);
+            """)
+            db.executemany("""INSERT INTO entries(path,parent,name,kind,ext,size,created,modified,attrs,
+                           total_size,child_files,enumerated) VALUES (?,?,?,?,?,?,0,0,?,4,?,?)""",
+                           [(str(root), str(root.parent), root.name, "folder", "", 0, 16, 1, 1),
+                            (str(keep), str(root), keep.name, "file", "txt", 4, 32, 0, 0)])
+            db.execute("INSERT INTO roots VALUES (?,?)", (str(root), time.time()))
+            db.execute("INSERT INTO file_notes VALUES (?,?,1)", (str(keep), "preserve this"))
+        svc = Service(str(dbpath))
+        try:
+            rows = svc.dispatch("list", {"parent": str(root)})["items"]
+            self.assertCountEqual([row["name"] for row in rows], [*names, keep.name])
+            for row in rows:
+                if row["kind"] == "folder":
+                    children = svc.dispatch("list", {"parent": row["path"]})["items"]
+                    self.assertEqual([item["name"] for item in children], ["readable.txt"])
+            self.assertEqual(svc.dispatch("list", {"query": "readable.txt"})["total"], len(names))
+            detail = svc.dispatch("detail", {"path": str(keep)})
+            self.assertEqual((detail["note"], detail["bookmarked"]), ("preserve this", True))
+        finally:
+            svc.close()
+
+    def test_upgrade_old_excluded_rows_preserves_explicit_exclusions(self):
+        permitted = self.root / "Reincluded"
+        permitted.mkdir()
+        (permitted / "visible.txt").write_text("fixture")
+        skip = self.root / "skip"
+        skip.mkdir()
+        self.call("exclusions", values=[str(skip)])
+        self.call("start", path=str(self.root))
+        self.wait("status")
+        self.svc.close()
+        self.svc = None
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM entries WHERE parent=?", (str(permitted),))
+            db.execute("UPDATE entries SET scan_state='excluded',size_known=0,enumerated=0,child_files=0 WHERE path=?",
+                       (str(permitted),))
+            db.execute("DELETE FROM index_preferences WHERE key='windows_access_policy'")
+        self.svc = Service(str(self.db))
+        self.assertEqual(self.call("exclusions"), [str(skip)])
+        self.assertEqual([r["name"] for r in self.call("list", parent=str(permitted))["items"]], ["visible.txt"])
+        self.assertEqual(self.call("detail", path=str(skip))["scan_state"], "excluded")
+
+    def test_unknown_file_sizes_do_not_become_empty_file_duplicates(self):
+        empty = self.root / "empty.zero"
+        empty.touch()
+        skipped = self.root / "skip.txt"
+        skipped.write_text("excluded file")
+        private = self.root / "skip.bin"
+        private.write_bytes(b"fixture")
+        self.call("exclusions", values=[str(skipped), str(private)])
+        self.call("start", path=str(self.root))
+        self.wait("status")
+        results = self.call("list", kind="file", maxSize=0)["items"]
+        self.assertEqual([r["path"] for r in results], [str(empty)])
+        dashboard = self.call("dashboard")
+        self.assertEqual(dashboard["potentialFiles"], 3)
+        by_type = self.call("storage", group="type")
+        self.assertFalse(by_type["sizeKnown"])
+        types = {row["name"]: row for row in by_type["items"]}
+        self.assertEqual(types["txt"]["size_known"], 0)
+        self.assertEqual(types["txt"]["size"], sum(f.stat().st_size for f in self.files if f.suffix == ".txt"))
+        self.assertEqual(types["md"]["size_known"], 1)
+        self.assertEqual((types["bin"]["size"], types["bin"]["size_known"]), (0, 0))
+        self.assertEqual((types["zero"]["size"], types["zero"]["size_known"]), (0, 1))
+        self.assertTrue(self.call("storage", group="type", path=str(self.a))["sizeKnown"])
+        self.assertEqual(self.call("storage", group="drive")["items"][0]["size_known"], 0)
+        self.assertEqual(dashboard["byDrive"][0]["size_known"], 0)
+        self.call("duplicates", action="start")
+        self.assertEqual(self.wait("duplicates")["total"], 3)
+        dest = self.area / "sizes.json"
+        self.call("export", format="json", destination=str(dest))
+        records = {r["name"]:r for r in json.loads(dest.read_text(encoding="utf-8"))}
+        self.assertEqual((records[skipped.name]["scan_state"], records[skipped.name]["size"]), ("excluded", None))
+        self.assertEqual(records[empty.name]["size"], 0)
+
+    def test_upgrade_removes_previously_cached_protected_metadata(self):
+        keep = str(self.files[0])
+        self.call("overlay", path=keep, note="keep this note", bookmarked=True)
+        self.svc.close()
+        self.svc = None
+        # An earlier development build indexed this synthetic credential-store path.
+        protected = self.root / ".ssh"
+        cached = protected / "cached-fixture.txt"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM index_preferences WHERE key NOT IN ('exclusions')")
+            db.executemany("INSERT INTO index_preferences VALUES (?, '1')",
+                           [("windows_access_policy",), ("windows_access_rebuild_queue",)])
+            db.executemany("""INSERT INTO entries(path,parent,name,kind,ext,size,created,modified,attrs)
+                           VALUES (?,?,?,?,?,0,0,0,?)""",
+                           [(str(protected), str(self.root), protected.name, "folder", "", 16),
+                            (str(cached), str(protected), cached.name, "file", "txt", 32)])
+        self.svc = Service(str(self.db))
+        self.assertEqual(self.call("list", directory=str(protected))["total"], 0)
+        dest = self.area / "migrated.json"
+        self.call("export", format="json", destination=str(dest))
+        paths = {row["path"] for row in json.loads(dest.read_text(encoding="utf-8"))}
+        self.assertNotIn(str(protected), paths)
+        self.assertNotIn(str(cached), paths)
+        self.assertIn(keep, paths)
+        kept = self.call("detail", path=keep)
+        self.assertEqual((kept["note"], kept["bookmarked"]), ("keep this note", True))
 
     def test_overlays_and_restart(self):
         file,target = map(str,self.files[:2])

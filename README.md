@@ -47,7 +47,9 @@ The build produces `dist\FileOS.exe` and an unpacked application under `dist\win
 ## Local data and limits
 
 - The default index is `%APPDATA%\FileOS\inventory.sqlite3`. Scanning reads metadata. File previews and duplicate verification read file contents when requested. Opening a file hands it to its Windows application.
-- FileOS supports local fixed and removable drive letters. It skips protected system, credential and browser locations by default. Add other exclusions in **Settings**. Junctions, symbolic links and offline placeholders receive metadata-only handling.
+- FileOS indexes local fixed and removable drives. It skips sensitive system directories, credential stores, browser profiles, and its own data by default. Add exclusions for individual files or folder trees in **Settings**. Junctions, symbolic links, and offline placeholders receive metadata-only handling.
+- Explorer marks user exclusions **Excluded**, access failures **Unreadable**, and sizes it cannot establish **Unknown**. You can request another scan while one is running. The status bar shows waiting locations, and pending full scans resume when you reopen FileOS.
+- When upgrading from a development build that indexed protected paths, FileOS removes their metadata from the active index. If this would remove a note, tag, collection membership, or manual link, it first saves the previous database beside the index as `<database-name>.before-index-policy-<id>.sqlite3`.
 - Change monitoring runs while FileOS is open. Use **Rescan folder** after offline edits or drive reconnection. A cancelled rescan preserves the previous committed inventory. Tags and relations are associated with paths, so an external move can require reapplying them.
 - Logical byte totals count hard-linked paths individually. Compression, sparse files and excluded directories can make indexed totals differ from physical drive usage.
 - The graph displays up to 380 nodes at once and pages large branches in groups of 18. The treemap displays up to 500 entries per scope and accounts for remaining bytes in an aggregate region.
@@ -59,8 +61,7 @@ The Electron main process owns native dialogs and shell operations. The renderer
 The Windows test suites generate synthetic fixtures. After preparing the runtime, run the backend and packaging tests from a working copy in an ordinary writable local directory.
 
 ```powershell
-.\runtime\python.exe -B tests\test_indexer.py
-.\runtime\python.exe -B tests\test_queries.py
+.\runtime\python.exe -B -m unittest discover -s tests -p "test_*.py" -v
 node --test tests/packaging-deps.cjs
 ```
 

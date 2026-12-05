@@ -1,17 +1,13 @@
-import { h, ic, bytes, fmtDate, base, fileIcon } from "./shared.js";
+import { h, ic, bytes, fmtDate, base, fileIcon, entrySize, indexStatus, canOpenEntry } from "./shared.js";
 
 const pageSize = 75;
 const asPath = (entry) => (typeof entry === "string" ? entry : entry.path);
 const number = (value) => Number(value || 0).toLocaleString();
 const attr = (value) => h(String(value ?? ""));
-const displayType = (entry) =>
-  entry.kind === "folder"
-    ? "Folder"
-    : entry.ext
-      ? entry.ext.toUpperCase()
-      : "File";
-const sizeOf = (entry) =>
-  entry.kind === "folder" ? entry.total_size : entry.size;
+function displayType(entry) {
+  const type = entry.kind === "folder" ? "Folder" : (entry.ext || "").toUpperCase() || "File";
+  return [type, indexStatus(entry)].filter(Boolean).join(" · ");
+}
 
 function action(name, label, icon, cls = "outline", compact = false) {
   return (
@@ -79,6 +75,8 @@ function fileData(entry) {
     attr(entry.path) +
     '" data-kind="' +
     attr(entry.kind) +
+    '" data-can-open="' +
+    canOpenEntry(entry) +
     '" data-file-entry tabindex="0"'
   );
 }
@@ -118,7 +116,7 @@ function entryTable(items, details, selected, timeField = "modified") {
           "</td><td>" +
           h(displayType(e)) +
           "</td><td>" +
-          bytes(sizeOf(e)) +
+          bytes(entrySize(e)) +
           "</td><td>" +
           h(fmtDate(e[timeField])) +
           "</td></tr>",
@@ -146,7 +144,7 @@ function entryGrid(items, selected) {
           "</strong><small>" +
           h(displayType(e)) +
           " · " +
-          bytes(sizeOf(e)) +
+          bytes(entrySize(e)) +
           "</small></button>",
       )
       .join("") +
@@ -268,6 +266,7 @@ export async function mountLibrary(container, ctx) {
   }
   function openEntry(el) {
     if (el.dataset.kind === "folder") ctx.navigate(el.dataset.path);
+    else if (el.dataset.canOpen === "false") select(el.dataset.path);
     else Promise.resolve(ctx.open(el.dataset.path)).catch(error);
   }
   function locs() {
@@ -446,7 +445,15 @@ export async function mountLibrary(container, ctx) {
     if (!result.items.length) {
       const filtered =
         state.query || Object.values(state.filters).some(Boolean);
-      const [title, help, icon] = filtered
+      const skipped = {
+        excluded: ["Excluded folder", "This folder or its target is in your exclusion list.", "folder"],
+        link: ["Metadata-only link", "FileOS records the link without indexing its target.", "folder"],
+        offline: ["Offline folder", "FileOS records this folder without downloading its contents.", "folder"],
+        cycle: ["Circular link", "This link leads back to a folder already on this path.", "folder"],
+        unreadable: ["Unreadable folder", "Windows did not allow FileOS to read this folder’s contents during the scan.", "folder"],
+        partial: ["Folder partially indexed", "FileOS skipped or could not read some entries in this folder.", "folder"],
+      };
+      const [title, help, icon] = (page === "explorer" && skipped[result.folderState]) || (filtered
         ? [
             "No matching items",
             "Adjust your search or filters to see more files.",
@@ -474,7 +481,7 @@ export async function mountLibrary(container, ctx) {
                   "No indexed files",
                   "Choose a folder to populate this view.",
                   "folder",
-                ];
+                ]);
       out.innerHTML = empty(
         title,
         help,
@@ -484,7 +491,12 @@ export async function mountLibrary(container, ctx) {
           : "",
       );
     } else {
+      const notice = page !== "explorer" ? "" : {
+        partial: "FileOS skipped or could not read some entries in this folder.",
+        unreadable: "FileOS could not read this folder. These entries come from an earlier scan.",
+      }[result.folderState];
       out.innerHTML =
+        (notice ? '<p class="caption">' + h(notice) + "</p>" : "") +
         (page === "timeline"
           ? timeline(result.items, selected, state.sort)
           : state.mode === "grid"

@@ -1,4 +1,4 @@
-import { h, ic, bytes, fmtDate, fileIcon, base } from "./shared.js";
+import { h, ic, bytes, fmtDate, fileIcon, base, entrySize, indexStatus, canOpenEntry, canBrowseChildren } from "./shared.js";
 const pair = (label, value) =>
   '<div class="inspect-pair"><span>' +
   h(label) +
@@ -48,6 +48,8 @@ export function showDevice(box, ctx) {
 export async function showEntry(box, path, ctx) {
   const item = await ctx.api("detail", { path });
   if (!ctx.current(path)) return;
+  const canOpen = canOpenEntry(item);
+  const countsKnown = item.enumerated === 1 && item.scan_state !== "partial";
   box.innerHTML =
     header() +
     '<div class="inspect-body"><div class="flex"><div class="file-hero">' +
@@ -64,10 +66,10 @@ export async function showEntry(box, path, ctx) {
     h(item.name) +
     '</h2><p class="inspect-path">' +
     h(item.path) +
-    '</p><button data-ia="open" class="outline">' +
-    ic("external-link") +
-    (item.kind === "folder" ? "Open folder" : "Open file") +
-    '</button><div class="inspect-section"><h3>Properties</h3>' +
+    "</p>" +
+    (canOpen ? '<button data-ia="open" class="outline">' +
+      ic("external-link") + (item.kind === "folder" ? "Open folder" : "Open file") + "</button>" : "") +
+    '<div class="inspect-section"><h3>Properties</h3>' +
     pair(
       "Type",
       item.kind === "folder"
@@ -76,13 +78,14 @@ export async function showEntry(box, path, ctx) {
           ? item.ext.toUpperCase() + " file"
           : "File",
     ) +
-    pair(
-      item.kind === "folder" ? "Indexed size" : "File size",
-      bytes(item.kind === "folder" ? item.total_size : item.size),
-    ) +
+    (indexStatus(item) ? pair("Indexing", indexStatus(item)) : "") +
+    pair(item.kind === "folder" ? "Folder size" : "File size", bytes(entrySize(item))) +
+    (item.size_known === 0 && item.total_size > 0
+      ? pair("Indexed bytes", bytes(item.total_size))
+      : "") +
     (item.kind === "folder"
-      ? pair("Direct files", item.child_files) +
-        pair("Direct folders", item.child_folders)
+      ? pair("Direct files", countsKnown ? item.child_files : "Unknown") +
+        pair("Direct folders", countsKnown ? item.child_folders : "Unknown")
       : "") +
     pair("Created", fmtDate(item.created)) +
     pair("Modified", fmtDate(item.modified)) +
@@ -123,12 +126,12 @@ export async function showEntry(box, path, ctx) {
           .join("")
       : '<p class="caption">No linked items</p>') +
     '</div></div><div class="inspect-section inspect-actions">' +
-    (item.kind === "file"
+    (item.kind === "file" && canOpen
       ? action("preview", "file-search", "Preview file")
       : "") +
-    action("containing", "folder-open", "Show in File Explorer") +
+    (canOpen ? action("containing", "folder-open", "Show in File Explorer") : "") +
     action("copy", "copy", "Copy path") +
-    (item.kind === "folder"
+    (canBrowseChildren(item)
       ? action("export", "download", "Export Markdown tree") +
         action("rescan", "refresh-cw", "Rescan folder")
       : "") +

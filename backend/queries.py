@@ -192,6 +192,9 @@ class Queries:
         return items
 
     def list_entries(self, args):
+        parent = args.get("parent")
+        if parent:
+            self.indexer.refresh_legacy_folder(parent)
         terms, params = [], []
         for field in ("parent", "kind"):
             if args.get(field):
@@ -215,7 +218,7 @@ class Queries:
             params.extend(exts)
         for field, op in (("minSize",">="),("maxSize","<=")):
             if args.get(field) not in (None, ""):
-                terms.append(f"e.total_size {op} ?")
+                terms.append(f"e.size_known=1 AND e.total_size {op} ?")
                 params.append(max(0, int(args[field])))
         for attr in ("created","modified"):
             for suffix in ("After","Before"):
@@ -236,6 +239,8 @@ class Queries:
         sort = args.get("sort") or "name"
         ordering = sorts.get(sort, "e.name") + (" COLLATE NOCASE" if sort in ("name","ext") else "")
         ordering += " DESC" if args.get("desc") else " ASC"
+        if sort == "size":
+            ordering = "e.size_known DESC, " + ordering
         if args.get("parent") and sort == "name":
             ordering = "e.kind DESC, " + ordering
         offset, limit = page(args)
@@ -244,7 +249,11 @@ class Queries:
             total = db.execute("SELECT count(*) FROM entries e WHERE " + where, params).fetchone()[0]
             rows = db.execute(f"SELECT e.* FROM entries e WHERE {where} ORDER BY {ordering},e.path LIMIT ? OFFSET ?",
                               [*params,limit,offset])
-            return {"items": self._decorate(db, rows), "total": total}
+            result = {"items": self._decorate(db, rows), "total": total}
+            if parent:
+                folder = db.execute("SELECT scan_state FROM entries WHERE path=? AND kind='folder'", (parent,)).fetchone()
+                result["folderState"] = folder[0] if folder else None
+            return result
 
     def _detail(self, db, path):
         base = self._decorate(db,[self._require(db,path)])[0]
@@ -317,28 +326,30 @@ class Queries:
         scope, params = scoped("e.path",path)
         if group == "type":
             sql = ("SELECT CASE WHEN ext='' THEN '[no extension]' ELSE ext END name, NULL path,"
-                   "'type' kind,sum(size) size,count(*) count FROM entries e "
+                   "'type' kind,sum(size) size,min(size_known) size_known,count(*) count FROM entries e "
                    f"WHERE kind='file' AND {scope} GROUP BY ext")
         elif group == "drive":
             sql = ("SELECT upper(substr(path,1,3)) name,upper(substr(path,1,3)) path,'drive' kind,"
-                   f"sum(size) size,count(*) count FROM entries e WHERE kind='file' AND {scope} GROUP BY upper(substr(e.path,1,3))")
+                   f"sum(size) size,min(size_known) size_known,count(*) count FROM entries e WHERE kind='file' AND {scope} GROUP BY upper(substr(e.path,1,3))")
         elif group == "folder":
             clause = "parent=?" if path else "path IN (SELECT path FROM roots)"
             params = [path] if path else []
-            sql = ("SELECT name,path,kind,total_size size,CASE WHEN kind='folder' THEN child_files+child_folders "
+            sql = ("SELECT name,path,kind,attrs,total_size size,scan_state,size_known,CASE WHEN kind='folder' THEN child_files+child_folders "
                    f"ELSE 1 END count FROM entries WHERE {clause}")
         else:
             raise ValueError("Storage group must be folder, type or drive.")
         return sql,params
 
     def storage(self,args):
+        if args.get("group","folder") == "folder" and args.get("path"):
+            self.indexer.refresh_legacy_folder(args["path"])
         sql,params = self._groups(None,args.get("group") or "folder",args.get("path"))
         offset,limit = page(args)
         with self.connection() as db:
             db.execute("BEGIN")
-            total,size = db.execute(f"SELECT count(*),coalesce(sum(size),0) FROM ({sql})",params).fetchone()
+            total,size,known = db.execute(f"SELECT count(*),coalesce(sum(size),0),coalesce(min(size_known),1) FROM ({sql})",params).fetchone()
             items = [dict(r) for r in db.execute(sql+" ORDER BY size DESC,name LIMIT ? OFFSET ?",[*params,limit,offset])]
-            return dict(items=items,total=total,otherBytes=size-sum(r["size"] for r in items))
+            return dict(items=items,total=total,sizeKnown=bool(known),otherBytes=size-sum(r["size"] for r in items))
 
     def dashboard(self,_):
         with self.connection() as db:
@@ -347,7 +358,7 @@ class Queries:
             folders = db.execute("SELECT count(*) FROM entries WHERE kind='folder'").fetchone()[0]
             empty = "kind='folder' AND enumerated=1 AND physically_empty=1"
             empty_count = db.execute("SELECT count(*) FROM entries WHERE "+empty).fetchone()[0]
-            candidates = ("SELECT count(*) n FROM entries WHERE kind='file' "
+            candidates = ("SELECT count(*) n FROM entries WHERE kind='file' AND size_known=1 "
                           "GROUP BY size HAVING count(*)>1")
             groups,potential = db.execute(f"SELECT count(*),coalesce(sum(n),0) FROM ({candidates})").fetchone()
             unavailable = db.execute("SELECT count(*) FROM entries WHERE kind='folder' AND enumerated<>1").fetchone()[0]
@@ -356,15 +367,15 @@ class Queries:
             for name,group in (("byType","type"),("byDrive","drive")):
                 sql,params = self._groups(db,group,None)
                 out[name] = [dict(row) for row in db.execute(sql+" ORDER BY size DESC,name",params)]
-            for key,where,order in (("largestFiles","kind='file'","size DESC"),
-                                    ("largestFolders","kind='folder'","total_size DESC"),
+            for key,where,order in (("largestFiles","kind='file' AND size_known=1","size DESC"),
+                                    ("largestFolders","kind='folder' AND (size_known=1 OR total_size>0)","total_size DESC"),
                                     ("recent","kind='file'","modified DESC"),
                                     ("recentCreated","kind='file'","created DESC"),
                                     ("empty",empty,"path")):
                 out[key] = self._decorate(db,db.execute(f"SELECT * FROM entries WHERE {where} ORDER BY {order} LIMIT 20"))
             return out
 
-    HASHES = (" FROM dup_hashes h JOIN entries e ON e.path=h.path AND e.kind='file' AND h.dirty=0 "
+    HASHES = (" FROM dup_hashes h JOIN entries e ON e.path=h.path AND e.kind='file' AND e.size_known=1 AND h.dirty=0 "
               "AND e.size=h.size AND e.modified=h.modified ")
 
     @staticmethod
@@ -453,8 +464,8 @@ class Queries:
                 # tables keep resident memory bounded on large equal-size sets.
                 db.execute("PRAGMA temp_store=FILE")
                 original_version = db.execute("PRAGMA data_version").fetchone()[0]
-                db.execute("CREATE TEMP TABLE candidates AS SELECT path,size,modified,created FROM entries WHERE kind='file' "
-                           "AND size IN (SELECT size FROM entries WHERE kind='file' GROUP BY size HAVING count(*)>1)")
+                db.execute("CREATE TEMP TABLE candidates AS SELECT path,size,modified,created FROM entries WHERE kind='file' AND size_known=1 "
+                           "AND size IN (SELECT size FROM entries WHERE kind='file' AND size_known=1 GROUP BY size HAVING count(*)>1)")
                 db.execute("CREATE TEMP TABLE verified(path TEXT PRIMARY KEY COLLATE NOCASE,digest TEXT,size INTEGER,modified REAL,signature TEXT)")
                 total = db.execute("SELECT count(*) FROM candidates").fetchone()[0]
                 with self.dup_lock:
@@ -557,7 +568,7 @@ class Queries:
             item = self._require(db,args["path"])
         return dict(path=self.indexer.validate_path(item["path"],content=True),kind=item["kind"])
 
-    EXPORT_FIELDS = ("path","parent","name","kind","ext","size","total_size","created","modified")
+    EXPORT_FIELDS = ("path","parent","name","kind","ext","size","total_size","created","modified","scan_state","size_known")
 
     @staticmethod
     def _markdown_name(name):
@@ -619,8 +630,13 @@ class Queries:
                             relative = ntpath.relpath(row["path"],base["path"])
                             depth = 0 if relative=="." else relative.count("\\")+1
                             label = self._markdown_name(row["name"] or row["path"])
-                            stream.write("  "*depth+"- "+label+("/" if row["kind"]=="folder" else "")+"\n")
+                            suffix = "/" if row["kind"]=="folder" else ""
+                            if row["scan_state"] in ("excluded", "unreadable", "partial", "cycle", "link", "offline"):
+                                suffix += " (" + row["scan_state"] + ")"
+                            stream.write("  "*depth+"- "+label+suffix+"\n")
                         else:
+                            if row["kind"] == "file" and not row["size_known"]:
+                                row["size"] = row["total_size"] = None
                             for field in ("created","modified"):
                                 row[field] = wire_timestamp(row[field])
                             if fmt=="json":

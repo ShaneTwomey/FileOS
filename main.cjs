@@ -116,7 +116,7 @@ async function start(pathname) {
       cancelId: 0,
       message: "Index " + pathname + "?",
       detail:
-        "This scans accessible, permitted folders across the drive. You can pause or cancel the scan.",
+        "FileOS indexes readable file and folder metadata. It skips protected locations and the exclusions in Settings. You can pause or cancel the scan.",
     });
     if (response !== 1) return null;
   }

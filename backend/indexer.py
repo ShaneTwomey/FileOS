@@ -12,7 +12,7 @@ import sqlite3
 import struct
 import threading
 import time
-
+import uuid
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS entries (
  created REAL NOT NULL, modified REAL NOT NULL, attrs INTEGER NOT NULL,
  total_size INTEGER NOT NULL DEFAULT 0, child_files INTEGER NOT NULL DEFAULT 0,
  child_folders INTEGER NOT NULL DEFAULT 0, enumerated INTEGER NOT NULL DEFAULT 0,
- physically_empty INTEGER NOT NULL DEFAULT 0
+ physically_empty INTEGER NOT NULL DEFAULT 0,
+ scan_state TEXT NOT NULL DEFAULT 'indexed', size_known INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS entries_parent ON entries(parent);
 CREATE INDEX IF NOT EXISTS entries_ext ON entries(ext);
@@ -89,6 +90,7 @@ CREATE INDEX IF NOT EXISTS entries_modified ON entries(modified);
 CREATE INDEX IF NOT EXISTS entries_created ON entries(created);
 CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY COLLATE NOCASE, scanned REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS index_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS full_scan_queue (path TEXT PRIMARY KEY COLLATE NOCASE, requested REAL NOT NULL);
 """
 
 
@@ -124,6 +126,10 @@ def _ancestors(path):
     return reversed(values)
 
 
+class MetadataOnly(PermissionError):
+    """Windows reports this path as a link, offline item, or cloud placeholder."""
+
+
 def _open_handle(path, access=0x80, share=3, flags=OPEN_FLAGS, folder=False):
     h = _create(_long(path), access, share, None, 3, flags, None)
     if h == INVALID or h is None:
@@ -133,7 +139,7 @@ def _open_handle(path, access=0x80, share=3, flags=OPEN_FLAGS, folder=False):
         if not _info(h, ctypes.byref(info)):
             raise ctypes.WinError(ctypes.get_last_error())
         if info.attrs & UNSAFE_ATTRS:
-            raise PermissionError("Links, offline items and cloud placeholders are metadata-only.")
+            raise MetadataOnly("Links, offline items and cloud placeholders are metadata-only.")
         if folder and not info.attrs & DIRECTORY:
             raise NotADirectoryError(path)
         return h
@@ -169,6 +175,20 @@ def _guard(path, directory=False):
             _close(h)
 
 
+def _inventory_stat(path):
+    # Pin all ancestors before inspecting the final entry without following it.
+    with _guard(ntpath.dirname(path), directory=True):
+        return os.lstat(_long(path))
+
+
+def _metadata_only_state(attrs):
+    if attrs & (0x1000 | 0x40000 | 0x400000):
+        return "offline"
+    if attrs & 0x400:
+        return "link"
+    return None
+
+
 def _db(path):
     conn = sqlite3.connect(path, timeout=30, isolation_level=None)
     conn.execute("PRAGMA foreign_keys=ON")
@@ -187,11 +207,31 @@ class Indexer:
         with contextlib.closing(_db(self.dbpath)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
-            if "physically_empty" not in {r[1] for r in db.execute("PRAGMA table_info(entries)")}:
+            db.execute("BEGIN IMMEDIATE")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(entries)")}
+            if "physically_empty" not in columns:
                 db.execute("ALTER TABLE entries ADD COLUMN physically_empty INTEGER NOT NULL DEFAULT 0")
+            if "scan_state" not in columns:
+                db.execute("ALTER TABLE entries ADD COLUMN scan_state TEXT NOT NULL DEFAULT 'indexed'")
+                db.execute("ALTER TABLE entries ADD COLUMN size_known INTEGER NOT NULL DEFAULT 1")
             row = db.execute("SELECT value FROM index_preferences WHERE key='exclusions'").fetchone()
             self._custom = json.loads(row[0]) if row else []
+            policy = db.execute("SELECT value FROM index_preferences WHERE key='windows_access_policy'").fetchone()
+            draft_queue = db.execute("SELECT 1 FROM index_preferences WHERE key='windows_access_rebuild_queue'").fetchone()
+            if not policy:
+                # Recheck the listing when opened, or on the next explicit rescan.
+                db.execute("""UPDATE entries SET scan_state='legacy', size_known=0
+                              WHERE kind='folder' AND physically_empty=0""")
+                for path in self._custom:
+                    db.execute("UPDATE entries SET scan_state='excluded',size_known=0 WHERE path=?", (path,))
+            if policy == ("1",) or draft_queue:
+                self._prune_draft_inventory(db)
+                db.execute("DELETE FROM index_preferences WHERE key='windows_access_rebuild_queue'")
+            if policy != ("2",):
+                db.execute("INSERT OR REPLACE INTO index_preferences VALUES ('windows_access_policy','2')")
             roots = [r[0] for r in db.execute("SELECT path FROM roots")]
+            db.commit()
+            self._requested = self._read_requests(db)
         self._lock = threading.RLock()
         self._signal = threading.Condition(self._lock)
         self._stopping = False
@@ -202,22 +242,82 @@ class Indexer:
         self._pending = {}
         self._last_event = 0.0
         self._first_event = 0.0
-        self._status = dict(state="idle", path="", count=0, errors=0, message="", current="",
+        self._status = dict(state="idle", path="", deep=False, count=0, errors=0, message="", current="",
                             watch_errors=0, revision=0, finished=0.0)
         for root in roots:
             self._watch_root(root)
         self._scheduler = threading.Thread(target=self._schedule, daemon=True, name="FileOS change queue")
         self._scheduler.start()
 
-    def _excluded(self, path):
-        if _inside(path, self._state_dir) or any(_inside(path, root) for root in self._custom):
+    def _protected(self, path):
+        if _inside(path, self._state_dir):
             return True
-        parts = path[3:].casefold().split("\\")
-        for part in parts:
-            if (part in EXCLUDED_NAMES or part == ".env" or part.startswith(".env.")
-                    or part.endswith(SECRET_EXTS) or part.startswith("ntuser.dat.")):
-                return True
-        return False
+        return any(part in EXCLUDED_NAMES or part == ".env" or part.startswith(".env.")
+                   or part.endswith(SECRET_EXTS) or part.startswith("ntuser.dat.")
+                   for part in path[3:].casefold().split("\\"))
+
+    def _excluded(self, path):
+        return self._protected(path) or any(_inside(path, root) for root in self._custom)
+
+    def _prune_draft_inventory(self, db):
+        # The development schema indexed sensitive names and descendants of
+        # junctions. Apply the release policy before any reader sees that cache.
+        overlays = [name for name, in db.execute("""SELECT name FROM sqlite_schema WHERE type='table'
+                     AND name IN ('file_notes','file_tags','members','relations')""")]
+
+        def overlay_count():
+            return sum(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in overlays)
+
+        original_count = overlay_count()
+        db.create_function("protected_path", 1, self._protected)
+        for table in ("entries", "roots", "full_scan_queue"):
+            db.execute(f"DELETE FROM {table} WHERE protected_path(path)")
+        boundaries = {p for p, in db.execute(
+            "SELECT path FROM entries WHERE kind='folder' AND attrs & ?", (UNSAFE_ATTRS,))}
+        # A separately selected root may have an alias *above* its first stored row.
+        selected = list(db.execute("SELECT path FROM roots UNION SELECT path FROM full_scan_queue"))
+        for path, in selected:
+            try:
+                with _guard(ntpath.dirname(path), directory=True):
+                    pass
+            except MetadataOnly:
+                boundaries.add(path)
+                db.execute("DELETE FROM entries WHERE path=?", (path,))
+            except (OSError, ValueError):
+                pass  # Keep the previous snapshot of a disconnected drive.
+        for boundary in boundaries:
+            prefix = boundary.rstrip("\\") + "\\"
+            upper = prefix[:-1] + "]"
+            db.execute("DELETE FROM entries WHERE path<>? AND path>=? AND path<?", (boundary, prefix, upper))
+            for table in ("roots", "full_scan_queue"):
+                db.execute(f"DELETE FROM {table} WHERE path=? OR (path>=? AND path<?)", (boundary, prefix, upper))
+        db.execute("""UPDATE entries SET scan_state=CASE WHEN attrs & ? THEN 'offline' ELSE 'link' END,
+                      size_known=0,size=0,total_size=0,enumerated=0,physically_empty=0,
+                      child_files=0,child_folders=0 WHERE attrs & ?""", (UNSAFE_ATTRS & ~0x400, UNSAFE_ATTRS))
+        folders = (p for p, in db.execute("SELECT path FROM entries WHERE kind='folder' ORDER BY length(path) DESC"))
+        self._recount(db, folders, ordered=True)
+        if overlay_count() < original_count:
+            # A separate reader sees the pre-migration snapshot in the WAL.
+            # If copying fails the surrounding write transaction rolls back.
+            backup = self.dbpath + ".before-index-policy-" + uuid.uuid4().hex + ".sqlite3"
+            partial = backup + ".partial"
+            try:
+                with contextlib.closing(_db(self.dbpath)) as original, contextlib.closing(sqlite3.connect(partial)) as dest:
+                    original.backup(dest)
+                os.rename(partial, backup)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(partial)
+
+    @staticmethod
+    def _read_requests(db):
+        return [row[0] for row in db.execute("SELECT path FROM full_scan_queue ORDER BY requested, path")]
+
+    @staticmethod
+    def _remove_requests(db, root):
+        prefix = root.rstrip("\\") + "\\"
+        db.execute("DELETE FROM full_scan_queue WHERE path=? OR (path>=? AND path<?)",
+                   (root, prefix, prefix[:-1] + "]"))
 
     def _allowed(self, path):
         path = _normal(path)
@@ -274,23 +374,28 @@ class Indexer:
 
     def set_exclusions(self, paths):
         if not isinstance(paths, list):
-            raise ValueError("Provide a list of absolute directory paths.")
-        paths = list(dict.fromkeys(_normal(p) for p in paths))
+            raise ValueError("Provide a list of absolute file or folder paths.")
+        paths = list({ntpath.normcase(p): p for p in map(_normal, paths)}.values())
         with self._lock, contextlib.closing(_db(self.dbpath)) as db:
             if self._busy():
                 raise RuntimeError("Finish or cancel the current scan before changing exclusions.")
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT OR REPLACE INTO index_preferences VALUES ('exclusions', ?)", (json.dumps(paths),))
             for p in paths:
+                self._remove_requests(db, p)
                 prefix = p.rstrip("\\") + "\\"
-                db.execute("DELETE FROM entries WHERE path=? OR substr(path,1,?)=? COLLATE NOCASE",
-                           (p, len(prefix), prefix))
-                db.execute("DELETE FROM roots WHERE path=? OR substr(path,1,?)=? COLLATE NOCASE",
-                           (p, len(prefix), prefix))
+                db.execute("""DELETE FROM entries WHERE path<>? AND substr(path,1,?)=? COLLATE NOCASE
+                              AND path NOT IN (SELECT path FROM roots)""", (p, len(prefix), prefix))
+                # Retain the boundary row (including an explicitly excluded file)
+                # and any selected root so it can be re-included in Settings.
+                db.execute("""UPDATE entries SET scan_state='excluded', size_known=0, size=0,total_size=0,
+                              child_files=0,child_folders=0,enumerated=0,physically_empty=0 WHERE path=? OR path IN
+                              (SELECT path FROM roots WHERE substr(path,1,?)=? COLLATE NOCASE)""", (p,len(prefix),prefix))
             if paths:
                 self._recount(db, {a for p in paths for a in _ancestors(ntpath.dirname(p))})
             db.commit()
             self._custom = paths
+            self._requested = self._read_requests(db)
             roots = [r[0] for r in db.execute("SELECT path FROM roots")]
             self._sync_watchers(roots)
             for root in roots:
@@ -299,27 +404,93 @@ class Indexer:
 
     def status(self):
         with self._lock:
-            return self._status.copy()
+            result = self._status.copy()
+            active_deep = self._busy() and result["deep"]
+            result["queued"] = [p for p in self._requested if not active_deep or not _inside(p, result["path"])]
+            return result
+
+    def refresh_legacy_folder(self, path):
+        """Publish only the opened legacy listing, even during a background rebuild."""
+        if not path:
+            return
+        with contextlib.closing(_db(self.dbpath)) as db:
+            row = db.execute("SELECT scan_state FROM entries WHERE path=? AND kind='folder'", (path,)).fetchone()
+            if row != ("legacy",):
+                return
+            with self._lock:
+                if self._stopping or self._paused or self._excluded(path):
+                    return
+            db.execute("ATTACH DATABASE ':memory:' AS stage")
+            try:
+                self._scan_attached(db, _normal(path), deep=False, explicit=False, direct_only=True)
+            except (OSError, ValueError):
+                return  # Disconnected volumes retain their last snapshot.
+            with self._lock:
+                self._status["revision"] += 1
 
     def _busy(self):
         return self._status["state"] in ("scanning", "paused")
 
     def start(self, path):
         path = self._allowed(path)
-        with _guard(path, directory=True), self._lock:
-            if self._busy():
-                raise RuntimeError("A scan is already running.")
+        try:
+            attrs = _inventory_stat(path).st_file_attributes
+            if not attrs & DIRECTORY:
+                raise NotADirectoryError(path)
+            if _metadata_only_state(attrs):
+                raise MetadataOnly("Links, offline items and cloud placeholders are metadata-only.")
+        except MetadataOnly:
+            raise
+        except PermissionError:
+            pass  # Retain the selected boundary when its metadata is unavailable.
+        requested = time.time()
+        with self._signal:
             if self._stopping:
                 raise RuntimeError("Indexer is shutting down.")
-            # Start watching before enumeration so edits during scanning get a follow-up.
-            if not any(_inside(path, root) for root in self._watch):
-                self._watch_root(path)
-            self._launch(path, True, True)
-            return self.status()
+            if any(_inside(path, pending) for pending in self._requested):
+                if not self._busy():
+                    self._launch_requested()
+                return self.status()
+            covering_job = self._active_job if self._busy() and self._status["deep"] and _inside(path, self._status["path"]) else None
+        # A long stage can coexist with this independent short write. Never
+        # hold the state lock while waiting for an inventory commit.
+        with contextlib.closing(_db(self.dbpath)) as db:
+            while True:
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or self._stopping:
+                        raise
+            covered = any(_inside(path, r[0]) for r in db.execute("SELECT path FROM roots WHERE scanned>=?", (requested,)))
+            if covering_job and not covered:
+                covered = db.execute("SELECT value FROM index_preferences WHERE key='last_completed_deep_job'").fetchone() == (covering_job,)
+            if not covered and not any(_inside(path, pending) for pending in self._read_requests(db)):
+                self._remove_requests(db, path)
+                db.execute("INSERT INTO full_scan_queue VALUES(?,?)", (path, requested))
+            db.commit()
+            with self._signal:
+                self._requested = self._read_requests(db)
+                if not self._stopping and not self._busy() and self._requested:
+                    self._launch_requested()
+                self._signal.notify_all()
+                return self.status()
+
+    def _launch_requested(self):
+        path = self._requested[0]
+        # Changes already waiting are covered by this traversal. Changes
+        # received after it starts still get their own reconciliation.
+        for key in list(self._pending):
+            if _inside(key[1], path):
+                self._pending.pop(key)
+        if not any(_inside(path, root) for root in self._watch):
+            self._watch_root(path)
+        self._launch(path, True, True)
 
     def _launch(self, path, deep, explicit):
         self._paused = self._cancelled = False
-        self._status.update(state="scanning", path=path, count=0, errors=0, current=path,
+        self._active_job = uuid.uuid4().hex
+        self._status.update(state="scanning", path=path, deep=deep, count=0, errors=0, current=path,
                             message="Indexing" if explicit else "Updating changed folders")
         self._worker = threading.Thread(target=self._run, args=(path, deep, explicit), daemon=True,
                                         name="FileOS index worker")
@@ -347,7 +518,15 @@ class Indexer:
                 self._paused = False
                 self._status.update(message="Cancelling scan")
                 self._signal.notify_all()
-            return self.status()
+                root = self._status["path"] if self._status["deep"] else None
+            else:
+                root = None
+        if root:
+            with contextlib.closing(_db(self.dbpath)) as db:
+                self._remove_requests(db, root)
+                with self._signal:
+                    self._requested = self._read_requests(db)
+        return self.status()
 
     def _checkpoint(self):
         with self._signal:
@@ -366,40 +545,62 @@ class Indexer:
         except Exception as exc:
             outcome, message = "error", str(exc)
         finally:
-            with self._signal:
-                self._paused = False
-                self._status.update(state=outcome, message=message, current="", finished=time.time())
-                if outcome == "complete":
-                    self._status["revision"] += 1
-                if not self._stopping:
-                    with contextlib.closing(_db(self.dbpath)) as db:
+            with contextlib.closing(_db(self.dbpath)) as db:
+                # A user cancel or an unrecoverable failure consumes this
+                # request. Shutdown leaves it durable for the next session.
+                if deep and outcome != "complete" and not self._stopping:
+                    self._remove_requests(db, root)
+                with self._signal:
+                    self._requested = self._read_requests(db)
+                    self._paused = False
+                    self._status.update(state=outcome, message=message, current="", finished=time.time())
+                    if outcome == "complete":
+                        self._status["revision"] += 1
+                    if not self._stopping:
                         self._sync_watchers([r[0] for r in db.execute("SELECT path FROM roots")])
-                self._signal.notify_all()
+                    self._signal.notify_all()
 
-    def _scan(self, db, root, deep, explicit):
+    def _scan(self, db, root, deep, explicit, direct_only=False):
+        # SQLite removes its private temporary staging database when the handle closes.
+        db.execute("ATTACH DATABASE '' AS stage")
+        try:
+            self._scan_attached(db, root, deep, explicit, direct_only)
+        finally:
+            db.set_progress_handler(None, 0)
+            if db.in_transaction:
+                db.rollback()
+            db.execute("DETACH DATABASE stage")
+
+    def _scan_attached(self, db, root, deep, explicit, direct_only):
         db.executescript("""
-        ATTACH DATABASE '' AS stage;
+        PRAGMA stage.journal_mode=OFF;
+        PRAGMA stage.cache_size=-32768;
         CREATE TABLE stage.seen (
           path TEXT PRIMARY KEY COLLATE NOCASE, parent TEXT COLLATE NOCASE, name TEXT, kind TEXT,
-          ext TEXT, size INTEGER, created REAL, modified REAL, attrs INTEGER
+          ext TEXT, size INTEGER, created REAL, modified REAL, attrs INTEGER, scan_state TEXT
         ) WITHOUT ROWID;
-        CREATE TABLE stage.listed (path TEXT PRIMARY KEY COLLATE NOCASE, ok INTEGER, empty INTEGER) WITHOUT ROWID;
+        CREATE TABLE stage.listed (path TEXT PRIMARY KEY COLLATE NOCASE, ok INTEGER, empty INTEGER,
+                                   scan_state TEXT) WITHOUT ROWID;
         """)
         known = _db(self.dbpath)
         try:
             db.execute("BEGIN")
-            self._enumerate(db, known, root, deep)
+            self._enumerate(db, known, root, deep, direct_only)
             db.commit()
         finally:
             known.close()
-        self._checkpoint()
-        with self._lock:
-            self._status["message"] = "Updating inventory totals"
+        if not direct_only:
+            self._checkpoint()
+            with self._lock:
+                self._status["message"] = "Updating inventory totals"
         db.execute("BEGIN IMMEDIATE")
-        db.set_progress_handler(lambda: int(self._stopping or self._cancelled), 10000)
+        db.set_progress_handler(lambda: int(self._stopping or (not direct_only and self._cancelled)), 10000)
         try:
+            if direct_only and db.execute("SELECT scan_state FROM entries WHERE path=?", (root,)).fetchone() != ("legacy",):
+                db.rollback()
+                return  # A newer full scan published while this listing was read.
             # A directory replaced by a regular file no longer owns its old descendants.
-            db.execute("""INSERT OR IGNORE INTO stage.listed SELECT s.path,0,0 FROM stage.seen s
+            db.execute("""INSERT OR IGNORE INTO stage.listed SELECT s.path,0,0,'indexed' FROM stage.seen s
                           JOIN entries e ON e.path=s.path WHERE s.kind='file' AND e.kind='folder'""")
             # Deleted children are known only for folders actually enumerated.
             db.execute("""
@@ -410,21 +611,31 @@ class Indexer:
             ) DELETE FROM entries WHERE path IN (SELECT path FROM gone)
             """)
             db.execute("""
-            INSERT INTO entries (path,parent,name,kind,ext,size,created,modified,attrs,total_size)
-            SELECT path,parent,name,kind,ext,size,created,modified,attrs,size FROM stage.seen WHERE true
+            INSERT INTO entries (path,parent,name,kind,ext,size,created,modified,attrs,total_size,scan_state,size_known)
+            SELECT path,parent,name,kind,ext,size,created,modified,attrs,size,scan_state,
+                   kind='file' AND scan_state='indexed' FROM stage.seen WHERE true
             ON CONFLICT(path) DO UPDATE SET path=excluded.path,parent=excluded.parent,name=excluded.name,
               kind=excluded.kind,ext=excluded.ext,size=excluded.size,created=excluded.created,
               modified=excluded.modified,attrs=excluded.attrs,
               total_size=CASE WHEN excluded.kind='file' THEN excluded.size ELSE entries.total_size END,
+              scan_state=CASE WHEN entries.kind=excluded.kind AND entries.kind='folder'
+                              THEN entries.scan_state ELSE excluded.scan_state END,
+              size_known=CASE WHEN entries.kind=excluded.kind AND entries.kind='folder'
+                              THEN entries.size_known ELSE excluded.size_known END,
+              enumerated=CASE WHEN entries.kind=excluded.kind AND entries.kind='folder'
+                              THEN entries.enumerated ELSE 0 END,
+              physically_empty=CASE WHEN entries.kind=excluded.kind AND entries.kind='folder'
+                                    THEN entries.physically_empty ELSE 0 END,
               child_files=CASE WHEN excluded.kind='file' THEN 0 ELSE entries.child_files END,
               child_folders=CASE WHEN excluded.kind='file' THEN 0 ELSE entries.child_folders END
             WHERE entries.parent IS NOT excluded.parent OR entries.name IS NOT excluded.name OR
               entries.kind<>excluded.kind OR entries.ext<>excluded.ext OR entries.size<>excluded.size OR
               entries.created<>excluded.created OR entries.modified<>excluded.modified OR entries.attrs<>excluded.attrs
+              OR (entries.kind='file' AND entries.scan_state<>excluded.scan_state)
             """)
-            db.execute("""UPDATE entries SET (enumerated,physically_empty)=(
-                          SELECT max(0,ok),empty FROM stage.listed l WHERE l.path=entries.path)
-                          WHERE path IN (SELECT path FROM stage.listed)""")
+            db.execute("""UPDATE entries SET (enumerated,physically_empty,scan_state)=(
+                          SELECT max(0,ok),empty,scan_state FROM stage.listed l WHERE l.path=entries.path)
+                          WHERE kind='folder' AND path IN (SELECT path FROM stage.listed)""")
             to_count = (x[0] for x in db.execute("SELECT path FROM stage.listed ORDER BY length(path) DESC"))
             self._recount(db, to_count, ordered=True)
             self._recount(db, _ancestors(ntpath.dirname(root)))
@@ -436,77 +647,137 @@ class Indexer:
                 db.execute("INSERT INTO roots VALUES(?,?)", (root, time.time()))
             if deep:
                 db.execute("UPDATE roots SET scanned=? WHERE path=?", (time.time(), root))
-            self._checkpoint()
+                self._remove_requests(db, root)
+                db.execute("INSERT OR REPLACE INTO index_preferences VALUES ('last_completed_deep_job',?)", (self._active_job,))
+            if not direct_only:
+                self._checkpoint()
             db.commit()
         except BaseException:
             db.set_progress_handler(None, 0)
             db.rollback()
-            if self._cancelled or self._stopping:
+            if (not direct_only and self._cancelled) or self._stopping:
                 raise Cancelled()
             raise
 
     @staticmethod
     def _recount(db, paths, ordered=False):
         for p in paths if ordered else sorted(set(paths), key=len, reverse=True):
-            db.execute("""UPDATE entries SET (total_size, child_files, child_folders)=(
+            db.execute("""UPDATE entries SET (total_size, child_files, child_folders, size_known)=(
                          SELECT coalesce(sum(total_size),0),count(*) FILTER (WHERE kind='file'),
-                                count(*) FILTER (WHERE kind='folder') FROM entries WHERE parent=?
+                                count(*) FILTER (WHERE kind='folder'),
+                                entries.scan_state='indexed' AND coalesce(min(child.size_known),1)
+                         FROM entries child WHERE child.parent=?
                          ) WHERE path=? AND kind='folder'""", (p, p))
 
-    def _enumerate(self, db, known, root, deep):
-        with _guard(root, directory=True):
-            stat = os.stat(_long(root), follow_symlinks=False)
+    def _enumerate(self, db, known, root, deep, direct_only=False):
+        self._allowed(root)
         parent = ntpath.dirname(root)
-        batch = [self._entry(root, None if parent == root else parent, stat)]
+        parent = None if parent == root else parent
+        try:
+            root_row = self._entry(root, parent, _inventory_stat(root))
+        except MetadataOnly:
+            raise  # Never publish rows reached through an uninspectable ancestor.
+        except PermissionError:
+            root_row = self._unavailable_row(known, root, parent, True, "unreadable")
+        if root_row[3] != "folder":
+            raise NotADirectoryError(root)
+        batch = [root_row]
         stack = [root]
+        root_state = _metadata_only_state(root_row[8])
+        if root_state:
+            db.execute("INSERT INTO stage.listed VALUES(?,0,0,?)", (root, root_state))
+            stack.clear()
         count, errors = 1, 0
         while stack:
-            self._checkpoint()
+            if not direct_only:
+                self._checkpoint()
             folder = stack.pop()
             empty = True
+            complete = True
             try:
                 with _guard(folder, directory=True), os.scandir(_long(folder)) as children:
                     for ent in children:
-                        empty = False
                         path = ntpath.join(folder, ent.name)
-                        if self._excluded(path):
+                        if self._protected(path):
+                            empty = False  # The folder is physically nonempty.
                             continue
+                        omitted = any(_inside(path, root) for root in self._custom)
                         try:
                             st = ent.stat(follow_symlinks=False)
-                        except OSError:
-                            errors += 1
-                            # Retain previously recorded metadata if this item is inaccessible.
-                            db.execute("""INSERT OR IGNORE INTO stage.seen SELECT path,parent,name,kind,ext,size,
-                                       created,modified,attrs FROM main.entries WHERE path=?""", (path,))
+                            row = self._entry(path, folder, st)
+                        except FileNotFoundError:
                             continue
-                        row = self._entry(path, folder, st)
-                        batch.append(row)
-                        count += 1
-                        if row[3] == "folder":
-                            if st.st_file_attributes & UNSAFE_ATTRS:
-                                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,0,0)", (path,))
-                            elif deep or not known.execute(
-                                "SELECT 1 FROM entries WHERE path=? AND kind='folder' AND enumerated=1", (path,)
-                            ).fetchone():
+                        except OSError:
+                            try:
+                                is_dir = ent.is_dir(follow_symlinks=False)
+                            except OSError:
+                                is_dir = None
+                            state = "excluded" if omitted else "unreadable"
+                            row = self._unavailable_row(known, path, folder, is_dir, state)
+                            if row[3] == "folder":
+                                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,?,0,?)",
+                                           (path, 0 if omitted else -1, state))
+                            if not omitted:
+                                errors += 1
+                                complete = False
+                        else:
+                            state = "excluded" if omitted else _metadata_only_state(st.st_file_attributes)
+                            if state:
+                                row = self._unmeasured(row, state)
+                                if row[3] == "folder":
+                                    db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,0,0,?)", (path, state))
+                            elif row[3] == "file":
+                                try:
+                                    # The parent is pinned. Probe read-data permission
+                                    # without reading content or following a replacement link.
+                                    _close(_open_handle(path, access=1 | 0x80, share=7))
+                                except FileNotFoundError:
+                                    continue
+                                except OSError:
+                                    row = self._unmeasured(row, "unreadable")
+                                    errors += 1
+                            elif not direct_only and (deep or not known.execute(
+                                    "SELECT 1 FROM entries WHERE path=? AND kind='folder' AND enumerated=1", (path,)
+                            ).fetchone()):
                                 stack.append(path)
+                        batch.append(row)
+                        empty = False
+                        count += 1
                         if len(batch) >= 512:
-                            self._checkpoint()
                             self._flush(db, batch)
-                            with self._lock:
-                                self._status.update(count=count, errors=errors, current=folder)
-                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,1,?)", (folder,int(empty)))
+                            if not direct_only:
+                                self._checkpoint()
+                                with self._lock:
+                                    self._status.update(count=count, errors=errors, current=folder)
+                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,1,?,?)",
+                           (folder,int(empty),"indexed" if complete else "partial"))
+            except MetadataOnly:
+                # A directory or its ancestor changed after its listing was staged.
+                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,0,0,'link')", (folder,))
             except OSError:
-                if folder == root:
-                    raise
                 errors += 1
-                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,-1,0)", (folder,))
-            with self._lock:
-                self._status.update(count=count, errors=errors, current=folder)
+                db.execute("INSERT OR REPLACE INTO stage.listed VALUES(?,-1,0,'unreadable')", (folder,))
+            if not direct_only:
+                with self._lock:
+                    self._status.update(count=count, errors=errors, current=folder)
         self._flush(db, batch)
 
     @staticmethod
+    def _unmeasured(row, state):
+        return row[:5] + (0,) + row[6:9] + (state,)
+
+    def _unavailable_row(self, known, path, parent, is_dir, state):
+        previous = known.execute("""SELECT path,parent,name,kind,ext,size,created,modified,attrs,scan_state
+                                    FROM entries WHERE path=?""", (path,)).fetchone()
+        if previous and (is_dir is None or (previous[3] == "folder") == is_dir):
+            return self._unmeasured(previous, state)
+        name = ntpath.basename(path) or path
+        return (path, parent, name, "folder" if is_dir else "file", "" if is_dir else ntpath.splitext(name)[1][1:].lower(),
+                0, 0, 0, DIRECTORY if is_dir else 0, state)
+
+    @staticmethod
     def _flush(db, batch):
-        db.executemany("INSERT OR REPLACE INTO stage.seen VALUES(?,?,?,?,?,?,?,?,?)", batch)
+        db.executemany("INSERT OR REPLACE INTO stage.seen VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
         batch.clear()
 
     @staticmethod
@@ -515,7 +786,8 @@ class Indexer:
         folder = bool(st.st_file_attributes & DIRECTORY)
         return (path, parent, name, "folder" if folder else "file",
                 "" if folder else ntpath.splitext(name)[1][1:].lower(), 0 if folder else st.st_size,
-                getattr(st, "st_birthtime", st.st_ctime), st.st_mtime, st.st_file_attributes)
+                getattr(st, "st_birthtime", st.st_ctime), st.st_mtime, st.st_file_attributes,
+                "legacy" if folder else "indexed")
 
     def _queue(self, root, folder, deep):
         with self._signal:
@@ -536,6 +808,9 @@ class Indexer:
             with self._signal:
                 if self._stopping:
                     return
+                if self._requested and not self._busy():
+                    self._launch_requested()
+                    continue
                 now = time.monotonic()
                 ready = self._pending and (now-self._last_event >= 1.2 or now-self._first_event >= 7.0)
                 if self._busy() or not ready:
@@ -548,10 +823,13 @@ class Indexer:
                 # A deleted directory is reconciled by the nearest existing parent.
                 while folder != root:
                     try:
-                        with _guard(folder, directory=True):
-                            break
-                    except (OSError, ValueError):
+                        if not _inventory_stat(folder).st_file_attributes & DIRECTORY:
+                            raise NotADirectoryError(folder)
+                        break
+                    except (FileNotFoundError, NotADirectoryError):
                         folder = ntpath.dirname(folder)
+                    except OSError:
+                        break  # Recheck this visible but possibly unreadable directory.
                 if _inside(folder, root) and not self._excluded(folder):
                     self._launch(folder, deep, False)
 
@@ -567,7 +845,7 @@ class Indexer:
 
     def _sync_watchers(self, roots):
         for root in list(self._watch):
-            if root not in roots:
+            if root not in roots or self._excluded(root):
                 stop, _ = self._watch.pop(root)
                 stop.set()
                 for key in list(self._pending):
@@ -592,8 +870,10 @@ class Indexer:
 
     def _listen(self, root, stop, recovered):
         # Overlapped I/O allows clean cancellation without writing to the watched tree.
-        with _guard(root, directory=True):
-            h = _open_handle(root, 1, 7, OPEN_FLAGS | 0x40000000, folder=True)
+        with _guard(self._allowed(root), directory=True):
+            h = _create(_long(root), 1, 7, None, 3, OPEN_FLAGS | 0x40000000, None)
+            if h == INVALID or h is None:
+                raise ctypes.WinError(ctypes.get_last_error())
         event = _event(None, True, False, None)
         if not event:
             _close(h)
@@ -605,7 +885,7 @@ class Indexer:
             while not stop.is_set():
                 ov = Overlapped(event=event)
                 n = wt.DWORD()
-                if not _read_changes(h, buffer, len(buffer), True, 0x5f, None, ctypes.byref(ov), None):
+                if not _read_changes(h, buffer, len(buffer), True, 0x15f, None, ctypes.byref(ov), None):
                     raise ctypes.WinError(ctypes.get_last_error())
                 while _wait(event, 250) == 258 and not stop.is_set():
                     pass
@@ -620,10 +900,12 @@ class Indexer:
                     continue
                 data, at = buffer.raw[:n.value], 0
                 while at + 12 <= len(data):
-                    following, _, length = struct.unpack_from("<III", data, at)
+                    following, action, length = struct.unpack_from("<III", data, at)
                     name = data[at+12:at+12+length].decode("utf-16le", errors="replace")
                     path = ntpath.join(root, name)
-                    if _inside(path, root) and not self._excluded(path):
+                    # A skipped folder's own rename/create/delete changes its
+                    # visible parent's listing. _queue filters events inside it.
+                    if not self._protected(path) and _inside(path, root) and (action != 3 or not self._excluded(path)):
                         self._queue(root, ntpath.dirname(path), False)
                     if not following:
                         break

@@ -1,4 +1,4 @@
-import { h, ic, bytes, fmtDate, base } from "./shared.js";
+import { h, ic, bytes, fmtDate, base, indexStatus, indexedSize } from "./shared.js";
 const colors = [
   "#ab9ad7",
   "#84b7cd",
@@ -21,7 +21,7 @@ const statRow = (e, text) =>
   '" title="' +
   h(e.path) +
   '"><span>' +
-  h(e.name) +
+  h([e.name, indexStatus(e)].filter(Boolean).join(" · ")) +
   "</span><span>" +
   h(text) +
   "</span></button>";
@@ -90,7 +90,7 @@ export async function overview(box, ctx) {
         "</span><span>" +
         count(t.count) +
         "</span><span>" +
-        bytes(t.size) +
+        indexedSize(t) +
         "</span></div>",
     )
     .join("");
@@ -120,7 +120,7 @@ export async function overview(box, ctx) {
       "File counts and sizes appear after indexing.",
     ) +
     section(
-      "Largest directories",
+      "Largest directories by indexed size",
       items(d.largestFolders, (e) => bytes(e.total_size)),
       "Index a location to compare folder sizes.",
     ) +
@@ -167,7 +167,7 @@ export async function overview(box, ctx) {
             "</span><span>" +
             count(e.count) +
             " files</span><span>" +
-            bytes(e.size) +
+            indexedSize(e) +
             "</span></div>",
         )
         .join(""),
@@ -268,7 +268,7 @@ export async function settingsPage(box, ctx) {
           "Rescan</button></div>",
       )
       .join("") +
-    '</section><section class="card card-pad"><h2>Excluded directories</h2><p class="caption">Enter one absolute local directory per line. Built-in system, browser and credential exclusions also apply.</p><textarea aria-label="Excluded directories" id="exclude-input" rows="4">' +
+    '</section><section class="card card-pad"><h2>Excluded files and folders</h2><p class="caption">FileOS skips sensitive system locations, credential stores, browser profiles and its own profile by default. To exclude other files or folder trees, enter one full local path per line.</p><textarea aria-label="Excluded files and folders" id="exclude-input" rows="4">' +
     h(exclusions.join("\n")) +
     '</textarea><button class="outline" id="save-excludes">' +
     ic("save") +

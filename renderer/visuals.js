@@ -1,5 +1,6 @@
 // FileOS visual workspaces. D3 is shipped locally and is used for layout only.
 import { hash01 } from "./vendor/fildos.js";
+import { entrySize, indexedSize, indexStatus, canOpenEntry, canBrowseChildren } from "./shared.js";
 const SVG = "http://www.w3.org/2000/svg";
 const paths = {
   branch:
@@ -366,7 +367,8 @@ export function mountGraph(container, ctx) {
         : "Unindexed drive";
   }
   function expandable(n) {
-    return isBranch(n) && (!n.driveMeta || driveState(n) !== "Unindexed drive");
+    return isBranch(n) && canBrowseChildren(n) &&
+      (!n.driveMeta || driveState(n) !== "Unindexed drive");
   }
   function driveInfo(n) {
     const d = n.driveMeta;
@@ -542,7 +544,7 @@ export function mountGraph(container, ctx) {
         return cur;
       }
       const addQueue = (node, depth) => {
-        if (node && !queued.has(node.key)) {
+        if (node && canBrowseChildren(node) && !queued.has(node.key)) {
           queued.add(node.key);
           queue.push({ node, depth });
         }
@@ -983,12 +985,13 @@ export function mountGraph(container, ctx) {
           yy = n.y + r + 4 / k;
         p.strokeText(label, n.x, yy);
         p.fillText(label, n.x, yy);
-        if (n.driveMeta && (shown.length <= 8 || highlighted)) {
+        const status = n.driveMeta ? driveState(n) : indexStatus(n);
+        if (status && (n.scan_state === "excluded" || shown.length <= 8 || highlighted)) {
           p.font = "400 " + fs * 0.83 + 'px "Segoe UI", sans-serif';
           p.fillStyle = "#b2abba";
-          p.strokeText(driveState(n), n.x, yy + fs * 1.23);
-          p.fillText(driveState(n), n.x, yy + fs * 1.23);
-          if (!roots.length) {
+          p.strokeText(status, n.x, yy + fs * 1.23);
+          p.fillText(status, n.x, yy + fs * 1.23);
+          if (n.driveMeta && !roots.length) {
             p.strokeText(driveInfo(n), n.x, yy + fs * 2.25);
             p.fillText(driveInfo(n), n.x, yy + fs * 2.25);
           }
@@ -1059,6 +1062,7 @@ export function mountGraph(container, ctx) {
   }
   function activate(n) {
     if (n.more) return more(n);
+    if (!canOpenEntry(n) && !canBrowseChildren(n)) return inspect(n);
     if (n.driveMeta && !expandable(n))
       return showMenu(n, n.x * scale.k + scale.x, n.y * scale.k + scale.y);
     if (isBranch(n)) {
@@ -1071,6 +1075,7 @@ export function mountGraph(container, ctx) {
     if (!n || n.more) return;
     menu = el("div", "vf-node-menu");
     menu.append(el("strong", "vf-menu-title", n.name));
+    if (indexStatus(n)) menu.append(el("small", "", indexStatus(n)));
     const add = (label, glyph, fn) =>
       menu.append(
         btn(
@@ -1101,11 +1106,13 @@ export function mountGraph(container, ctx) {
         add(isOpen(n) ? "Collapse branch" : "Expand branch", "branch", () =>
           toggle(n),
         );
-      if (!n.synthetic) {
+      if (!n.synthetic && canBrowseChildren(n)) {
         add("Focus this folder", "focus", () => changeFocus(n.path));
         add("Browse folder", "folder", () => ctx.navigate?.(n.path));
       }
-    } else add("Open file", "file", () => ctx.open?.(n.path));
+    } else if (canOpenEntry(n)) {
+      add("Open file", "file", () => ctx.open?.(n.path));
+    }
     if (!n.synthetic) add("Inspect", "sliders", () => inspect(n));
     if (n.driveMeta && n.synthetic) {
       if (ctx.rescan) add("Index drive…", "drive", () => ctx.rescan(n.path));
@@ -1158,6 +1165,8 @@ export function mountGraph(container, ctx) {
           : next.path +
             (next.driveMeta
               ? "\n" + driveState(next) + " · " + driveInfo(next)
+              : indexStatus(next)
+                ? "\n" + indexStatus(next)
               : isBranch(next)
                 ? "\nClick for branch actions · Double-click to focus"
                 : "")
@@ -1524,12 +1533,12 @@ export function mountGraph(container, ctx) {
         );
       pick.title = n.path;
       row.append(pick);
-      if (n.driveMeta || n.synthetic)
+      if (n.driveMeta || n.synthetic || indexStatus(n))
         row.append(
           el(
             "small",
             "vf-context-label",
-            n.driveMeta ? driveState(n) : "Path ancestor",
+            n.driveMeta ? driveState(n) : n.synthetic ? "Path ancestor" : indexStatus(n),
           ),
         );
       if (expandable(n))
@@ -1623,6 +1632,7 @@ export function mountStorage(container, ctx) {
     records = [],
     total = 0,
     bytes = 0,
+    sizesKnown = true,
     other = 0,
     limit = 100,
     history = [],
@@ -1718,8 +1728,8 @@ export function mountStorage(container, ctx) {
       ? "Loading storage…"
       : loadError
         ? "Could not load storage"
-        : size(bytes) +
-          " indexed · " +
+        : (sizesKnown || bytes > 0 ? size(bytes) + " indexed" : "Unknown size") +
+          " · " +
           total.toLocaleString() +
           (group === "type"
             ? " file types"
@@ -1751,7 +1761,9 @@ export function mountStorage(container, ctx) {
         empty(
           area,
           "No indexed bytes here",
-          total
+          !sizesKnown
+            ? "Some items have an unknown size. Open File explorer to see their indexing status."
+            : total
             ? "The entries in this location have zero recorded size."
             : "This location has no indexed files.",
         );
@@ -1787,11 +1799,12 @@ export function mountStorage(container, ctx) {
             maximumFractionDigits: 1,
           }) + "%"
         : "0%";
+      const amount = indexedSize(item);
       tile.title =
-        (item.path || item.name) + "\n" + size(item.size) + " · " + part;
+        (item.path || item.name) + "\n" + amount + " · " + part;
       tile.setAttribute(
         "aria-label",
-        item.name + ", " + size(item.size) + ", " + part,
+        item.name + ", " + amount + ", " + part,
       );
       const roomy = tw > 115 && th > 64,
         snug = tw > 48 && th > 24;
@@ -1814,12 +1827,12 @@ export function mountStorage(container, ctx) {
         tile.append(el("strong", "", item.name));
         if (tw > 70 && th > 40)
           tile.append(
-            el("span", "", size(item.size) + (tw > 135 ? " · " + part : "")),
+            el("span", "", amount + (tw > 135 ? " · " + part : "")),
           );
       }
       if (item === selected) tile.classList.add("chosen");
       function describe() {
-        detail.textContent = item.name + " · " + size(item.size) + " · " + part;
+        detail.textContent = item.name + " · " + amount + " · " + part;
       }
       tile.addEventListener("mouseenter", describe);
       tile.addEventListener("focus", describe);
@@ -1859,7 +1872,7 @@ export function mountStorage(container, ctx) {
         tile.classList.add("chosen");
         describe();
       });
-      if (!item.remainder && group === "folder" && item.kind === "file")
+      if (!item.remainder && group === "folder" && item.kind === "file" && canOpenEntry(item))
         tile.addEventListener("dblclick", () => ctx.open?.(item.path));
       map.append(tile);
     }
@@ -1910,6 +1923,7 @@ export function mountStorage(container, ctx) {
         result = {
           items: driveRoots.slice(0, limit),
           total: driveRoots.length,
+          sizeKnown: driveRoots.every((n) => n.size_known !== 0),
           otherBytes: driveRoots.slice(limit).reduce((s, n) => s + n.size, 0),
         };
       } else
@@ -1920,6 +1934,7 @@ export function mountStorage(container, ctx) {
         });
       if (!active || token !== revision) return;
       records = result.items || [];
+      sizesKnown = result.sizeKnown ?? records.every((n) => n.size_known !== 0);
       total = result.total ?? records.length;
       other = result.otherBytes || 0;
       bytes = records.reduce((s, r) => s + (Number(r.size) || 0), other);
@@ -1991,6 +2006,7 @@ export function mountTree(container, ctx) {
   }
   function activate(n) {
     if (n.kind === "folder") ctx.navigate?.(n.path);
+    else if (!canOpenEntry(n)) pick(n);
     else ctx.open?.(n.path);
   }
   async function request(n, append = false) {
@@ -2010,6 +2026,7 @@ export function mountTree(container, ctx) {
         sort: "name",
       });
       if (!active || token !== epoch) return;
+      if (data.folderState) n.scan_state = data.folderState;
       slot.items = append ? [...slot.items, ...data.items] : data.items;
       slot.total = data.total;
     } catch (e) {
@@ -2061,7 +2078,8 @@ export function mountTree(container, ctx) {
       const key = clean(n.path),
         row = el("div", "vf-tree-row"),
         folder = n.kind === "folder",
-        opened = open.has(key);
+        expandable = canBrowseChildren(n),
+        opened = expandable && open.has(key);
       row.setAttribute("role", "treeitem");
       row.dataset.path = n.path;
       row.tabIndex = tabPath
@@ -2074,8 +2092,8 @@ export function mountTree(container, ctx) {
       row.style.setProperty("--level", Math.min(level, 22));
       row.setAttribute("aria-level", String(level + 1));
       row.setAttribute("aria-selected", String(clean(picked) === key));
-      if (folder) row.setAttribute("aria-expanded", String(opened));
-      const twist = folder
+      if (expandable) row.setAttribute("aria-expanded", String(opened));
+      const twist = expandable
         ? btn(
             (opened ? "Collapse " : "Expand ") + n.name,
             (e) => {
@@ -2086,17 +2104,17 @@ export function mountTree(container, ctx) {
             true,
           )
         : el("span", "vf-twist-space");
-      if (folder) twist.tabIndex = -1;
+      if (expandable) twist.tabIndex = -1;
       const sym = el("span", "vf-tree-icon");
       sym.style.color = palette[kindOf(n)];
       sym.append(icon(folder ? "folder" : "file"));
-      const name = el("span", "vf-tree-name", n.name),
+      const name = el("span", "vf-tree-name", [n.name, indexStatus(n)].filter(Boolean).join(" · ")),
         meta = el(
           "span",
           "vf-tree-size",
-          n.total_size != null || n.size != null
-            ? size(folder ? n.total_size : n.size)
-            : "",
+          n.size_known === 0 || n.scan_state === "excluded" || n.scan_state === "unreadable"
+            ? "Unknown"
+            : entrySize(n) != null ? size(entrySize(n)) : "",
         );
       row.title = n.path;
       row.append(twist, sym, name, meta);
@@ -2124,7 +2142,7 @@ export function mountTree(container, ctx) {
         else if (e.key === "Home") next = all[0];
         else if (e.key === "End") next = all.at(-1);
         else if (e.key === "ArrowRight") {
-          if (folder && !opened) toggle(n, true);
+          if (expandable && !opened) toggle(n, true);
           else if (
             folder &&
             all[index + 1]?.getAttribute("aria-level") == String(level + 2)
@@ -2180,7 +2198,9 @@ export function mountTree(container, ctx) {
               "more",
             ),
           );
-        else tail.textContent = "Empty folder";
+        else if (n.scan_state === "unreadable") tail.textContent = "Folder contents are unreadable";
+        else if (n.scan_state === "partial") tail.textContent = "Folder contents are partially indexed";
+        else tail.textContent = "No indexed children";
         tree.append(tail);
       }
     }

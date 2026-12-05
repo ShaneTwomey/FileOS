@@ -13,6 +13,7 @@ export const ic = (name, cls = "") =>
   h(name) +
   '"></use></svg>';
 export function bytes(n) {
+  if (n == null) return "Unknown";
   n = Number(n);
   if (!Number.isFinite(n)) return "—";
   const labels = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -28,6 +29,28 @@ export function bytes(n) {
     " " +
     labels[i]
   );
+}
+export function entrySize(entry) {
+  if (entry.size_known === 0) return null;
+  return entry.kind === "folder" ? entry.total_size : entry.size;
+}
+export function indexedSize(entry) {
+  if (entry.size_known !== 0) return bytes(entry.size);
+  return entry.size > 0 ? bytes(entry.size) + " indexed" : "Unknown";
+}
+// Windows reparse, offline, recall-on-open and recall-on-data-access attributes.
+const metadataOnlyAttributes = 0x400 | 0x1000 | 0x40000 | 0x400000;
+export function indexStatus(entry) {
+  const labels = { excluded: "Excluded", unreadable: "Unreadable", partial: "Partially indexed", cycle: "Circular link", link: "Metadata-only link", offline: "Offline", legacy: "Awaiting refresh" };
+  return labels[entry.scan_state] || (entry.attrs & metadataOnlyAttributes ? "Metadata only" : "");
+}
+export function canOpenEntry(entry) {
+  return !(entry.attrs & metadataOnlyAttributes) &&
+    !["excluded", "unreadable", "cycle", "link", "offline"].includes(entry.scan_state);
+}
+export function canBrowseChildren(entry) {
+  return entry.kind === "folder" && !(entry.attrs & metadataOnlyAttributes) &&
+    !["excluded", "cycle", "link", "offline"].includes(entry.scan_state);
 }
 export const fmtDate = (sec) =>
   Number.isFinite(Number(sec)) && Number(sec) > 0

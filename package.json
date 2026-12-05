@@ -1,0 +1,63 @@
+{
+  "name": "fileos",
+  "productName": "FileOS",
+  "version": "1.0.0",
+  "description": "Local file inventory and visual Windows explorer",
+  "author": "FileOS",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "prepareRuntime": "powershell -NoProfile -ExecutionPolicy Bypass -File build/prepare.ps1",
+    "package": "powershell -NoProfile -ExecutionPolicy Bypass -File build/package.ps1"
+  },
+  "devDependencies": {
+    "@fontsource/inter": "5.3.0",
+    "d3": "7.9.0",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "lucide-static": "1.88.0",
+    "playwright-core": "1.65.2"
+  },
+  "build": {
+    "appId": "local.fileos.desktop",
+    "productName": "FileOS",
+    "asar": true,
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "renderer/**/*",
+      "licenses/**/*",
+      "!node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime"
+      },
+      {
+        "from": "backend",
+        "to": "backend",
+        "filter": [
+          "*.py"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "build/icon.ico",
+      "signExecutable": false
+    },
+    "portable": {
+      "artifactName": "FileOS.exe",
+      "requestExecutionLevel": "user"
+    },
+    "npmRebuild": false,
+    "compression": "normal",
+    "directories": {
+      "output": "dist"
+    }
+  }
+}

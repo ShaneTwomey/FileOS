@@ -1,0 +1,155 @@
+.lib-pane {
+  min-width: 0;
+}
+.lib-pane .lib-toolbar {
+  gap: 6px;
+}
+.lib-search {
+  flex: 1 1 160px;
+  min-width: 135px;
+}
+.lib-toolbar select {
+  font-size: 12px;
+  max-width: 120px;
+}
+.lib-toolbar .active {
+  background: var(--accent-dark);
+  color: var(--accent);
+}
+.lib-empty h2 {
+  color: var(--text);
+}
+.lib-empty p {
+  margin-bottom: 5px;
+}
+.lib-root {
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 13px;
+}
+.lib-root > .ico:first-child {
+  color: var(--accent);
+  width: 24px;
+  height: 24px;
+}
+.lib-root span {
+  display: grid;
+  gap: 5px;
+}
+.lib-root strong {
+  color: var(--text);
+}
+.lib-root small {
+  word-break: break-all;
+}
+.lib-entry-label {
+  display: block;
+  min-width: 0;
+}
+.lib-entry-label .path-detail,
+.lib-entry-label .lib-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lib-table-wrap {
+  overflow: auto;
+}
+.lib-table {
+  table-layout: fixed;
+  min-width: 390px;
+}
+.lib-table th:first-child {
+  width: auto;
+}
+.lib-table th:nth-child(2) {
+  width: 14%;
+}
+.lib-table th:nth-child(3) {
+  width: 13%;
+}
+.lib-table th:nth-child(4) {
+  width: 24%;
+}
+.lib-table tr:last-child td {
+  border-bottom: 0;
+}
+.lib-table td:not(:first-child) {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lib-filters {
+  margin-bottom: 15px;
+}
+.lib-filter-actions,
+.lib-new {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.lib-new {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin: 0;
+}
+.lib-new input {
+  flex: 0 1 230px;
+}
+.lib-collections {
+  margin: 0 0 18px;
+  display: grid;
+  gap: 11px;
+}
+.filter-grid .lib-check {
+  display: flex;
+  align-items: center;
+}
+.lib-check input {
+  accent-color: var(--accent);
+}
+.lib-time-section .day {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.lib-time-section .day small {
+  font-size: 10px;
+}
+.lib-verification {
+  margin-bottom: 15px;
+}
+.lib-verification p {
+  color: var(--muted);
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.lib-verification progress {
+  accent-color: var(--accent);
+  width: 100%;
+  height: 6px;
+  margin-top: 12px;
+}
+.lib-verification button {
+  flex: none;
+}
+.lib-digest {
+  color: var(--quiet);
+  font:
+    10px Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+  margin: 7px 0;
+}
+.lib-dupe-path {
+  width: 100%;
+}
+.lib-dupe-path.selected {
+  color: var(--accent);
+  background: var(--accent-dark);
+}

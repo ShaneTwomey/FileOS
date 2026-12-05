@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>FileOS</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="visuals.css" />
+    <link rel="stylesheet" href="library.css" />
+    <link rel="stylesheet" href="extra.css" />
+  </head>
+  <body>
+    <header id="titlebar">
+      <div class="brand"><img src="mark.png" alt="" />FileOS</div>
+      <span class="app-title">File workspace</span>
+      <div class="top-actions">
+        <button id="search-top"></button
+        ><button id="toggle-inspector" aria-label="Toggle inspector"></button>
+      </div>
+    </header>
+    <div id="shell">
+      <aside id="sidebar">
+        <div class="nav-scroll">
+          <div class="nav-section">Workspace</div>
+          <nav id="nav-work"></nav>
+          <div class="nav-section">Library</div>
+          <nav id="nav-lib"></nav>
+          <div class="nav-section root-label">Indexed locations</div>
+          <div id="roots-nav"></div>
+        </div>
+        <div class="side-bottom">
+          <button id="settings-nav"></button
+          ><button class="primary" id="index-folder"></button>
+        </div>
+      </aside>
+      <div
+        class="resizer"
+        id="resize-left"
+        role="separator"
+        tabindex="0"
+        aria-label="Resize navigation"
+        aria-orientation="vertical"
+      ></div>
+      <main>
+        <div id="tabs"></div>
+        <div id="route"></div>
+        <section id="page-header"></section>
+        <div id="workspace"></div>
+      </main>
+      <div
+        class="resizer"
+        id="resize-right"
+        role="separator"
+        tabindex="0"
+        aria-label="Resize inspector"
+        aria-orientation="vertical"
+      ></div>
+      <aside id="inspector"></aside>
+    </div>
+    <footer id="statusbar"></footer>
+    <div id="toasts" aria-live="polite"></div>
+    <dialog id="modal"></dialog>
+    <div id="contextmenu" hidden></div>
+    <div id="icon-defs" hidden></div>
+    <script src="vendor/icons.js"></script>
+    <script src="vendor/d3.min.js"></script>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

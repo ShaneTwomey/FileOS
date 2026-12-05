@@ -1,0 +1,136 @@
+.capacity-ring {
+  width: 103px;
+  height: 103px;
+  margin: 19px auto;
+  border-radius: 50%;
+  background: conic-gradient(
+    var(--accent) 0 var(--pct),
+    #343644 var(--pct) 100%
+  );
+  padding: 9px;
+}
+.capacity-ring > div {
+  border-radius: 50%;
+  background: var(--rail);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.capacity-ring strong {
+  font-size: 23px;
+  letter-spacing: -1px;
+  font-weight: 500;
+}
+.capacity-ring span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.saved {
+  color: var(--accent);
+  background: var(--accent-dark);
+}
+.note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.inspect-actions .flex > .icon-only {
+  width: 24px;
+  flex: none;
+}
+.type-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 12px;
+  align-items: center;
+  font-size: 11px;
+  margin: 8px 0;
+  color: var(--muted);
+}
+.type-row span:first-child {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.audit-detail {
+  margin: 13px 0 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.audit-detail b {
+  font-size: 19px;
+  color: var(--text);
+}
+.locations {
+  margin-top: 15px;
+}
+.drive-focused {
+  border-color: var(--accent);
+}
+#exclude-input {
+  margin: 10px 0;
+}
+.view-host {
+  min-height: 100%;
+}
+.visual-page {
+  overflow: hidden !important;
+  display: flex;
+  flex-direction: column;
+}
+.visual-page .view-host {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+.tab-add {
+  width: 30px;
+}
+.menu-separator {
+  height: 1px;
+  background: var(--edge);
+  margin: 3px 0;
+}
+.export-formats {
+  display: grid;
+  gap: 7px;
+}
+.export-formats button {
+  justify-content: flex-start;
+  text-align: left;
+  padding: 10px;
+}
+.export-formats button span {
+  display: grid;
+  gap: 3px;
+}
+.export-formats small {
+  font-size: 11px;
+}
+.status-path {
+  max-width: 28vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nav-section.root-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.inspect-name {
+  word-break: break-word;
+}
+.type-row .dot {
+  margin-right: 3px;
+}
+.view-host .card h2 {
+  line-height: 1.35;
+}
+.muted-error {
+  color: #e8b9a3;
+}
+.view-host [data-path]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

@@ -7,6 +7,7 @@
   "private": true,
   "main": "main.cjs",
   "scripts": {
+    "postinstall": "node build/prepare-node-gyp.cjs",
     "start": "electron .",
     "prepareRuntime": "powershell -NoProfile -ExecutionPolicy Bypass -File build/prepare.ps1",
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File build/package.ps1"
@@ -18,6 +19,11 @@
     "electron-builder": "26.18.0",
     "lucide-static": "1.88.0",
     "playwright-core": "1.65.2"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "tar": "8.1.3"
+    }
   },
   "build": {
     "appId": "local.fileos.desktop",

@@ -56,11 +56,12 @@ The build produces `dist\FileOS.exe` and an unpacked application under `dist\win
 
 The Electron main process owns native dialogs and shell operations. The renderer draws the graph and treemap with D3. A bundled Python service handles Windows traversal, indexing and SQLite queries over private standard I/O pipes. The service messages and data model are documented in [the backend protocol](backend/RPC.md).
 
-The Windows test suites generate synthetic fixtures. After preparing the runtime, run the backend tests from a working copy in an ordinary writable local directory.
+The Windows test suites generate synthetic fixtures. After preparing the runtime, run the backend and packaging tests from a working copy in an ordinary writable local directory.
 
 ```powershell
 .\runtime\python.exe -B tests\test_indexer.py
 .\runtime\python.exe -B tests\test_queries.py
+node --test tests/packaging-deps.cjs
 ```
 
 The [test directory](tests/) also includes packaged desktop smoke tests and separate disk-indexing and query benchmarks. The graph's deterministic seed helper is adapted from FilDOS under its [MIT license](licenses/FilDOS.txt). Asset preparation copies the notices for D3, Lucide and Inter into the application.

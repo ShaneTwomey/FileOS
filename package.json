@@ -7,7 +7,7 @@
   "private": true,
   "main": "main.cjs",
   "scripts": {
-    "postinstall": "node build/prepare-node-gyp.cjs",
+    "postinstall": "node build/prepare-node-gyp.cjs && node build/prepare-temp.cjs",
     "start": "electron .",
     "prepareRuntime": "powershell -NoProfile -ExecutionPolicy Bypass -File build/prepare.ps1",
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File build/package.ps1"
@@ -22,6 +22,12 @@
   },
   "overrides": {
     "app-builder-lib": {
+      "@electron/asar": "4.3.4",
+      "@electron/universal": "3.0.6",
+      "minimatch@>=7 <11.0.8": "11.0.10",
+      "temp": {
+        "rimraf": "6.1.4"
+      },
       "tar": "8.1.3"
     }
   },

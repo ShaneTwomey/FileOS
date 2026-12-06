@@ -19,8 +19,12 @@ foreach($weight in 400,500,600,700) { Copy-Item "$Modules/@fontsource/inter/file
 $icons = 'panels-top-left','hard-drive','folders','network','chart-no-axes-combined','layout-dashboard','chart-pie','clock-3','copy','bookmark','layers-3','settings-2','folder-plus','search','panel-right','panel-left','plus','x','chevron-right','chevron-left','folder','file','file-text','image','music','film','code-2','archive','database','check','circle-dot','circle-help','list','grid-2x2','list-tree','download','sliders-horizontal','arrow-up-right','external-link','link-2','tag','pencil','refresh-cw','pause','play','square','monitor','folder-open','arrow-up','chevrons-up-down','activity','calendar-days','house','command','list-filter','circle-check','hard-drive-download','layers','chart-column','hash','ellipsis','shield-check','book-open','chart-bar','boxes','maximize-2','check-check','circle','triangle-alert','file-search','library-big','files','scan-line','mouse-pointer-2','folder-tree','arrow-right','arrow-left','arrow-down','panel-right-close','grip-vertical','save','trash-2','minus','git-fork','unplug','info','laptop','list-ordered','history','circle-plus','rotate-ccw','layout-grid','map','loader-circle','share-2'
 $symbols = foreach($icon in $icons){ $f=Join-Path "$Modules/lucide-static/icons" "$icon.svg"; if(Test-Path $f){$svg=[xml](Get-Content -Raw -LiteralPath $f); '<symbol id="i-'+$icon+'" viewBox="0 0 24 24">'+$svg.svg.InnerXml+'</symbol>'} }
 Set-Content -Encoding utf8 -LiteralPath "$vendorDir/icons.svg" -Value ('<svg xmlns="http://www.w3.org/2000/svg">'+($symbols -join '')+'</svg>')
-$iconMarkup = Get-Content -Raw -LiteralPath "$vendorDir/icons.svg"
+# Read a plain string so PowerShell cannot serialize file-provider metadata or local paths.
+$iconMarkup = [System.IO.File]::ReadAllText("$vendorDir/icons.svg")
 $iconJson = ConvertTo-Json -Compress -InputObject $iconMarkup
+if ((ConvertFrom-Json -InputObject $iconJson) -isnot [string]) {
+  throw 'The generated icon script must contain only the SVG string.'
+}
 Set-Content -Encoding utf8 -LiteralPath "$vendorDir/icons.js" -Value ("document.getElementById('icon-defs').innerHTML = " + $iconJson + ';')
 if (!$Zip) { $Zip=Join-Path $runtimeDir 'python-bin.zip'; curl.exe -fLsS --retry 3 'https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip' -o $Zip; if($LASTEXITCODE){throw 'Python download failed'} }
 $checksum = [System.Security.Cryptography.SHA256]::Create()

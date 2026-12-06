@@ -56,6 +56,7 @@ async function launch() {
   win.setDefaultTimeout(8000);
   win.on('pageerror', e => errors.push(e.message));
   await win.waitForFunction(() => Boolean(window.fileOS && document.querySelector('[data-page]')));
+  assert.equal(await win.locator('#icon-defs svg symbol#i-folder').count(), 1, 'Folder icon markup loaded');
 }
 
 const rpc = (method, args={}) => win.evaluate(([method,args])=>window.fileOS.api(method,args),[method,args]);
